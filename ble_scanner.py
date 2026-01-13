@@ -3,10 +3,77 @@
 BLE Device Scanner with Distance Estimation
 Scans for nearby Bluetooth Low Energy devices and estimates their distance.
 Uses Kalman filtering for smoother RSSI values.
+Publishes data via MQTT for consumption by other apps.
 """
 
 import asyncio
+import argparse
+import json
+from datetime import datetime, timezone
+
 from bleak import BleakScanner
+import paho.mqtt.client as mqtt
+
+
+class MQTTPublisher:
+    """MQTT client for publishing beacon data."""
+
+    def __init__(self, broker: str, port: int, topic: str, username: str = None, password: str = None):
+        self.broker = broker
+        self.port = port
+        self.topic = topic
+        self.connected = False
+
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+
+        if username and password:
+            self.client.username_pw_set(username, password)
+
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+
+    def _on_connect(self, client, userdata, flags, rc, properties=None):
+        if rc == 0:
+            self.connected = True
+            print(f"[MQTT] Connected to {self.broker}:{self.port}")
+        else:
+            print(f"[MQTT] Connection failed with code {rc}")
+
+    def _on_disconnect(self, client, userdata, flags, rc, properties=None):
+        self.connected = False
+        print("[MQTT] Disconnected")
+
+    def connect(self):
+        """Connect to the MQTT broker."""
+        try:
+            self.client.connect(self.broker, self.port, keepalive=60)
+            self.client.loop_start()
+        except Exception as e:
+            print(f"[MQTT] Failed to connect: {e}")
+
+    def publish(self, beacons: list):
+        """Publish beacon data to MQTT topic."""
+        if not self.connected:
+            return
+
+        payload = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "beacons": beacons
+        }
+
+        try:
+            self.client.publish(self.topic, json.dumps(payload), qos=1)
+        except Exception as e:
+            print(f"[MQTT] Publish error: {e}")
+
+    def disconnect(self):
+        """Disconnect from the MQTT broker."""
+        self.client.loop_stop()
+        self.client.disconnect()
+
+
+# Global MQTT publisher (initialized in main if enabled)
+mqtt_publisher: MQTTPublisher | None = None
 
 
 class KalmanFilter:
@@ -236,9 +303,79 @@ async def scan_ble_devices():
         for beacon in custom_beacons:
             print(f"{beacon['id']:<18} {beacon['distance']:>6.2f} m  {beacon['category']:<10} {beacon['raw_rssi']:>4}   {beacon['filtered_rssi']:>6.1f} dBm")
 
+        # Publish to MQTT if enabled
+        if mqtt_publisher:
+            mqtt_data = [
+                {
+                    "id": b["id"],
+                    "distance_m": b["distance"],
+                    "rssi_raw": b["raw_rssi"],
+                    "rssi_filtered": b["filtered_rssi"],
+                    "category": b["category"]
+                }
+                for b in custom_beacons
+            ]
+            mqtt_publisher.publish(mqtt_data)
+
+
+def parse_args():
+    """Parse command line arguments."""
+    parser = argparse.ArgumentParser(
+        description="BLE Beacon Scanner with MQTT publishing",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  %(prog)s                              # Scan without MQTT
+  %(prog)s --mqtt-broker localhost      # Publish to local mosquitto
+  %(prog)s --mqtt-broker broker.hivemq.com --mqtt-port 1883
+        """
+    )
+
+    parser.add_argument(
+        "--mqtt-broker",
+        help="MQTT broker hostname (enables MQTT publishing)"
+    )
+    parser.add_argument(
+        "--mqtt-port",
+        type=int,
+        default=1883,
+        help="MQTT broker port (default: 1883)"
+    )
+    parser.add_argument(
+        "--mqtt-topic",
+        default="ble/beacons",
+        help="MQTT topic to publish to (default: ble/beacons)"
+    )
+    parser.add_argument(
+        "--mqtt-username",
+        help="MQTT username (if required)"
+    )
+    parser.add_argument(
+        "--mqtt-password",
+        help="MQTT password (if required)"
+    )
+
+    return parser.parse_args()
+
 
 def main():
     """Main entry point."""
+    global mqtt_publisher
+
+    args = parse_args()
+
+    # Initialize MQTT if broker is specified
+    if args.mqtt_broker:
+        mqtt_publisher = MQTTPublisher(
+            broker=args.mqtt_broker,
+            port=args.mqtt_port,
+            topic=args.mqtt_topic,
+            username=args.mqtt_username,
+            password=args.mqtt_password
+        )
+        mqtt_publisher.connect()
+        print(f"[MQTT] Publishing to {args.mqtt_broker}:{args.mqtt_port} topic: {args.mqtt_topic}")
+
     try:
         asyncio.run(scan_ble_devices())
     except KeyboardInterrupt:
@@ -247,6 +384,9 @@ def main():
         print(f"\nError during scan: {e}")
         print("\nMake sure Bluetooth is enabled and you have the required permissions.")
         print("On macOS: System Settings > Privacy & Security > Bluetooth")
+    finally:
+        if mqtt_publisher:
+            mqtt_publisher.disconnect()
 
 
 if __name__ == "__main__":
